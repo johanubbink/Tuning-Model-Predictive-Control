@@ -1,0 +1,57 @@
+# Headless replication of the motivating example of "From Instantaneous to
+# Predictive Control" (RA-L 2025). It is separate from .devcontainer/Dockerfile,
+# which clones CasADi and fatrop without a version; fatrop's main branch no
+# longer has the "fatropy" package that the controllers import.
+#
+# Build (from the repository root, about 7 min with JOBS=2):
+#   docker build --build-arg JOBS=2 -f docker/Dockerfile.demo -t tuning-mpc-demo .
+# Run (CPU only, no display):
+#   docker run --init --rm --cpus=2 tuning-mpc-demo
+# Keep the curves and figures (directory writable by uid 1000 or use --user):
+#   docker run --init --rm -v <out>:/out -e OUT_DIR=/out tuning-mpc-demo
+FROM ubuntu:22.04
+
+ARG JOBS=2
+# CasADi 3.6.6 (Aug 2024) and fatrop v0.0.4 (3c09fcd, 2024-09-18), the last
+# releases before the repository's final commit (2024-09-23)
+ARG CASADI_TAG=3.6.6
+ARG FATROP_COMMIT=3c09fcd72b863e760d866410b425da883349c4c4
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-dev python3-pip git ca-certificates gfortran \
+        liblapack-dev pkg-config cmake make gcc g++ swig pybind11-dev ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --no-cache-dir setuptools==74.1.2 wheel==0.44.0 \
+        numpy==1.26.4 scipy==1.13.1 pandas==2.2.2 matplotlib==3.9.2 \
+        tqdm==4.66.5 quadprog==0.1.12
+
+RUN git clone --depth 1 --branch "${CASADI_TAG}" https://github.com/casadi/casadi.git /tmp/casadi \
+    && cmake -S /tmp/casadi -B /tmp/casadi/build -DCMAKE_BUILD_TYPE=Release \
+        -DWITH_IPOPT=OFF -DWITH_BUILD_IPOPT=OFF -DWITH_BUILD_MUMPS=OFF \
+        -DWITH_BUILD_METIS=OFF -DWITH_OPENMP=OFF -DWITH_THREAD=OFF \
+        -DWITH_EXAMPLES=OFF -DWITH_PYTHON=ON -DWITH_PYTHON3=ON \
+        -DPYTHON_PREFIX=/usr/local/lib/python3.10/dist-packages \
+        -DINSTALL_INTERNAL_HEADERS=ON \
+    && make -C /tmp/casadi/build -j"${JOBS}" install \
+    && ldconfig && rm -rf /tmp/casadi
+
+# MARCH_NATIVE is ON by default in fatrop: switched off for a portable image
+RUN git clone https://github.com/meco-group/fatrop.git /opt/fatrop \
+    && cd /opt/fatrop && git checkout "${FATROP_COMMIT}" \
+    && git submodule update --init --recursive \
+    && cd fatropy \
+    && CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}" \
+       CMAKE_ARGS="-DBLASFEO_TARGET=X64_AUTOMATIC -DENABLE_MULTITHREADING=OFF -DWITH_SPECTOOL=ON -DMARCH_NATIVE=OFF" \
+       pip3 install --no-cache-dir --no-build-isolation . \
+    && rm -rf /opt/fatrop
+
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.10/dist-packages/fatropy:/usr/local/lib \
+    MPLBACKEND=Agg OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+RUN python3 -c "import fatropy.spectool"
+
+COPY . /opt/tuning_mpc
+RUN useradd --create-home --uid 1000 demo
+USER demo
+WORKDIR /home/demo
+CMD ["python3", "/opt/tuning_mpc/docker/demo/run_demo.py"]
